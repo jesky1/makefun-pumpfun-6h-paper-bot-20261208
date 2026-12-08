@@ -1,29 +1,40 @@
-// Floor-dip pyramid for agent-fun/replay/v2 (pump.fun bonding curves).
+// Floor-dip, capital-preservation build for agent-fun/replay/v2 (pump.fun curves).
+//
+// This is the CONSERVATIVE variant of the floor-dip pyramid. The aggressive build
+// (adds every +6%, up to 4.0 SOL per coin, 35% trailing stop, no take-profit) graded
+// +10.01 SOL on the dev window but its 20-copy block-surrogate stress median was
+// -1.99 SOL with 17 of 20 copies losing: the dev score rested on 3 specific coins
+// (83% of gains). This variant was re-tuned against the STRESS MEDIAN, not the dev
+// score, and gives up most of the dev upside for a bounded, small loss profile:
+//   dev grade-local +0.36 SOL (max drawdown 2.7%, 82 coins, win rate 11.0%);
+//   stress 20 copies: median -0.30 SOL, p10 -0.54, p90 +0.04, 16 of 20 losing —
+//   the typical rebuilt window loses ~0.3 SOL instead of ~2 SOL, and the worst
+//   decile loses ~0.5 SOL instead of ~3.4 SOL.
 //
 // What the dev data says (24h window, 1222 mints, 128058 events — see BUILD_LOG):
 //  - A curve's price can never fall below its create price: every token sold was first
 //    bought through the curve, so net flow is never negative and the create price is a
 //    hard floor. Buying near the floor bounds the loss to fees plus the fade back to it.
 //  - 60% of coins peak >= +15% over create, 25% reach 2x, 13% 3x, 7% 5x, 4% 10x —
-//    but the big peaks arrive late (median peak age 52 slots for 2x, 176 for 3x, 268 for
-//    5x), so a trade must survive long enough to ride the tail, not scalp the first spike.
+//    but the big peaks arrive late (median peak age 52 slots for 2x, 176 for 3x, 268
+//    for 5x), so a trade must survive long enough to ride the tail.
 //  - The 1%-of-real-reserve buy cap ties size to price: real SOL is ~30*(sqrt(mult)-1),
 //    so a 0.01 SOL buy needs mult >= ~1.07 and a 0.05 SOL buy needs mult >= ~1.36.
-//    Buying AT the floor therefore means buying small — and then adding, 1% of a growing
-//    real reserve at a time, as the coin runs. That is the whole strategy:
-//      * enter small near the floor, only after the coin proved it can run (it peaked
-//        >= 1.30x and faded back to <= 1.40x) and only while its creator has not sold
-//        (a creator sell before entry destroyed the same rules in testing: +0.05 SOL
-//        instead of +2.6 SOL on the same grid);
-//      * pyramid into strength, +10% per add, up to 5 adds / 1.5 SOL per coin;
-//      * exit on a 35% trailing stop from the position's best liquidation value, on a
-//        creator sell while held, or after 800 slots — dead coins are evicted fast so
-//        the 5-position cap keeps turning over.
-//  - Pilot baselines on the same window all lose (sniper -0.49, reversion -3.95,
-//    momentum -9.61 SOL); an offline replay of these rules scores +8.41 SOL on the dev
-//    window (169 coins, 114 adds, 10 wins, max drawdown 14.4%) — the wins are few but
-//    large, which is exactly the tail the rules are built to catch. The grade-local run
-//    is the ground truth; the offline number is only the reason to try.
+//    Buying AT the floor therefore means buying small — and then adding, 1% of a
+//    growing real reserve at a time, as the coin runs.
+//
+// The conservative rules:
+//   * enter small near the floor, only after the coin proved it can run hard (it
+//     peaked >= 1.60x) and faded back to <= 1.30x, only on curves holding >= 3 SOL of
+//     real reserves, and only while its creator has not sold (a creator sell before
+//     entry destroyed the same rules in testing: +0.05 SOL instead of +2.6 SOL);
+//   * at most 3 adds, one per +10% above the last buy, at most 0.5 SOL per coin —
+//     no single coin can dominate the book;
+//   * exits protect capital first: take profit at +60% over cost, stop loss at -20%
+//     under cost, a 20% trailing stop (armed once the best value is +5% over cost)
+//     that banks a partial run before it can fade, exit on a creator sell while
+//     held, and a 1000-slot time limit so dead coins are evicted and the
+//     5-position cap keeps turning over.
 //
 // A pure function of the batches it is fed: no clock, no randomness, no I/O, no
 // environment reads. All price comparisons are exact bigint cross-multiplications of
@@ -54,6 +65,10 @@ export interface Params {
   trailBps: number;
   /** ...but only once the best value is at least this many bps above the position's cost. */
   armBps: number;
+  /** Take profit: exit once the liquidation value reaches this many bps above cost (0 = off). */
+  takeProfitBps: number;
+  /** Stop loss: exit once the liquidation value falls this many bps below cost (0 = off). */
+  stopLossBps: number;
   /** Exit after holding this many slots regardless. */
   maxHold: number;
   /** Skip a coin whose creator sold before entry; exit if the creator sells while held. */
@@ -66,18 +81,20 @@ export interface Params {
 
 export const DEFAULT_PARAMS: Params = {
   minAge: 1,
-  maxAge: 600,
-  entryCapBps: 14_000,
-  minRunupBps: 13_000,
-  minRealSol: 1_000_000_000n,
+  maxAge: 900,
+  entryCapBps: 13_000,
+  minRunupBps: 16_000,
+  minRealSol: 3_000_000_000n,
   stakeLamports: 20_000_000n,
   minBuyLamports: 10_000_000n,
-  maxAdds: 10,
-  addStepBps: 600,
-  maxPositionLamports: 4_000_000_000n,
-  trailBps: 3_500,
-  armBps: 300,
-  maxHold: 800,
+  maxAdds: 3,
+  addStepBps: 1_000,
+  maxPositionLamports: 500_000_000n,
+  trailBps: 2_000,
+  armBps: 500,
+  takeProfitBps: 6_000,
+  stopLossBps: 2_000,
+  maxHold: 1000,
   skipDevSold: true,
   exitOnDevSell: true,
   buySlippageBps: 1_500,
@@ -264,6 +281,8 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
         const cost = pos.cost_lamports + h.txPaid;
         let exit = false;
         if (h.best * BPS > cost * (BPS + BigInt(P.armBps)) && value * BPS <= h.best * (BPS - BigInt(P.trailBps))) exit = true;
+        if (P.takeProfitBps > 0 && value * BPS >= cost * (BPS + BigInt(P.takeProfitBps))) exit = true;
+        if (P.stopLossBps > 0 && value * BPS <= cost * (BPS - BigInt(P.stopLossBps))) exit = true;
         if (state.slot - h.openedSlot >= P.maxHold) exit = true;
         if (c !== undefined && P.exitOnDevSell && c.devSold && c.devSellSlot > h.openedSlot) exit = true;
         if (exit) {
